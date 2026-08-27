@@ -1,54 +1,25 @@
-# QuickSeat — Concurrency Challenge (Broken Starter)
+# QuickSeat — Concurrency-Safe Booking API
 
-**QuickSeat** is a flash sale seat booking API. When a popular event goes live, thousands of users hit the booking endpoint simultaneously.
-
-This repository contains a **deliberately broken implementation**. Your job is to identify the two flaws, apply the two-layer defence strategy, and document your understanding.
-
----
-
-## The Two Flaws
-
-| Flaw | File | What's missing |
-|---|---|---|
-| No rate limiter | `src/routes/bookings.js` | Any IP can send unlimited requests per second |
-| No unique constraint | `prisma/schema.prisma` | Two concurrent inserts for the same seat can both succeed |
-
----
+QuickSeat is a flash-sale seat booking API designed for simultaneous booking attempts. The implementation uses two complementary defenses: an IP-based limiter protects server capacity, while a PostgreSQL composite unique constraint makes duplicate seat ownership impossible.
 
 ## Setup
 
-### 1. Install dependencies
+Install dependencies and configure a PostgreSQL database:
 
 ```bash
 npm install
-```
-
-### 2. Configure environment
-
-```bash
 cp .env.example .env
-# Edit .env with your PostgreSQL connection string
+# Set DATABASE_URL in .env
 ```
 
-### 3. Run the database migration
+Apply the checked-in Prisma migration and seed sample data:
 
 ```bash
-npx prisma migrate dev --name init
-```
-
-### 4. Seed sample data
-
-```bash
+npx prisma migrate deploy
 node prisma/seed.js
 ```
 
-### 5. Start the server
-
-```bash
-npm run dev
-```
-
----
+Start the API with `npm run dev` for development or `npm start` for a normal process. Run `npm run validate` to validate the Prisma schema and JavaScript syntax.
 
 ## API Endpoints
 
@@ -58,7 +29,7 @@ npm run dev
 | `GET` | `/api/bookings/show/:showId` | List all bookings for a show |
 | `GET` | `/health` | Health check |
 
-### Book a seat — request body
+A booking request has the following shape:
 
 ```json
 {
@@ -68,60 +39,27 @@ npm run dev
 }
 ```
 
----
+The booking endpoint accepts at most ten attempts per IP in one minute. The eleventh attempt returns `429 Too Many Requests`. A valid booking returns `201 Created`. If the same `(seatId, showId)` pair already exists, Prisma reports `P2002`; the service translates that expected conflict into `409 Conflict`.
 
-## Observing the Race Condition
+## Why This Is Concurrency-Safe
 
-To see the flaw in action, send two simultaneous requests for the same seat:
+The route intentionally does not call `findFirst()` before inserting. A pre-check would create a race window because two requests could both observe an empty result before either insert commits. Instead, `@@unique([seatId, showId])` in `prisma/schema.prisma` lets PostgreSQL arbitrate competing writes atomically. The first insert wins and the losing request receives a clear conflict response.
 
-**Using curl in two terminal windows at the same time:**
+The rate limiter is defense layer one: it reduces floods and protects server resources. The database constraint is defense layer two: it protects the invariant even when concurrent requests originate from different IP addresses or bypass the HTTP route.
 
-```bash
-# Terminal 1
-curl -X POST http://localhost:3000/api/bookings/book \
-  -H "Content-Type: application/json" \
-  -d '{"userId": 1, "seatId": 1, "showId": 1}'
+## Verification
 
-# Terminal 2 — run this at the same time as Terminal 1
-curl -X POST http://localhost:3000/api/bookings/book \
-  -H "Content-Type: application/json" \
-  -d '{"userId": 2, "seatId": 1, "showId": 1}'
-```
-
-Both will return `201 Created`. Then check the bookings:
+Use two concurrent requests with different users but the same seat and show. The expected outcome is one `201` and one `409`, with exactly one booking in the database:
 
 ```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:3000/api/bookings/book \
+  -H 'Content-Type: application/json' \
+  -d '{"userId":1,"seatId":1,"showId":1}' &
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:3000/api/bookings/book \
+  -H 'Content-Type: application/json' \
+  -d '{"userId":2,"seatId":1,"showId":1}' &
+wait
 curl http://localhost:3000/api/bookings/show/1
 ```
 
-You'll see two bookings for the same seat. This is the race condition.
-
----
-
-## Your Tasks
-
-1. **Add a rate limiter** — create `src/middleware/rateLimiter.js` using `express-rate-limit` and apply it to `POST /book`
-2. **Add a unique constraint** — add `@@unique([seatId, showId])` to the `Booking` model in `prisma/schema.prisma` and run `npx prisma migrate dev`
-3. **Catch P2002** — update `src/services/bookingService.js` to catch `PrismaClientKnownRequestError` with `err.code === 'P2002'` and return `409 Conflict`
-4. **Remove findFirst()** — the check-then-insert pattern provides false security; remove it
-5. **Fill in `concurrency-explainer.md`** — explain the root cause and your fixes in your own words
-6. **Push to your own repo and create a PR**
-
----
-
-## Sample Data Reference
-
-After seeding, you have:
-
-| Resource | Details |
-|---|---|
-| Users | Alice (id: 1), Bob (id: 2) |
-| Show | Coldplay Live 2025 (id: 1) |
-| Seats | A1–A5 (id: 1–5) |
-
----
-
-## Submission
-
-- GitHub PR link (from `fix/concurrency-and-rate-limit` branch to `main`)
-- Video explanation (3–5 minutes, uploaded to Google Drive with public access)
+See [`concurrency-explainer.md`](./concurrency-explainer.md) for the technical rationale behind the design.

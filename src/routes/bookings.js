@@ -1,57 +1,51 @@
-// src/routes/bookings.js
-
 const express = require('express');
-const router  = express.Router();
 const bookingService = require('../services/bookingService');
+const prisma = require('../db');
+const { bookingLimiter } = require('../middleware/rateLimiter');
 
-// ❌ FLAW 1: No rate limiter on this route.
-//
-// Any IP can send unlimited requests per second.
-// A bot or a double-click can flood this endpoint and exhaust
-// your server's resources before a single real user gets through.
-//
-// Fix required:
-//   - Install express-rate-limit
-//   - Create src/middleware/rateLimiter.js
-//   - Apply bookingLimiter as middleware before this handler
+const router = express.Router();
 
-// POST /api/bookings/book
-// Books a seat for a show on behalf of a user
-router.post('/book', async (req, res, next) => {
+function parsePositiveInteger(value) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+// The database's composite unique constraint is the source of truth for
+// concurrent bookings. The limiter protects the endpoint from request floods.
+router.post('/book', bookingLimiter, async (req, res, next) => {
   try {
-    const { userId, seatId, showId } = req.body;
+    const userId = parsePositiveInteger(req.body.userId);
+    const seatId = parsePositiveInteger(req.body.seatId);
+    const showId = parsePositiveInteger(req.body.showId);
 
     if (!userId || !seatId || !showId) {
       return res.status(400).json({
-        message: 'userId, seatId, and showId are required'
+        message: 'userId, seatId, and showId must be positive integers'
       });
     }
 
-    const result = await bookingService.createBooking({
-      userId: Number(userId),
-      seatId: Number(seatId),
-      showId: Number(showId)
-    });
+    const result = await bookingService.createBooking({ userId, seatId, showId });
 
     if (!result.success) {
       return res.status(result.status).json({ message: result.message });
     }
 
-    res.status(201).json(result.booking);
-  } catch (err) {
-    next(err);
+    return res.status(201).json(result.booking);
+  } catch (error) {
+    return next(error);
   }
 });
 
-// GET /api/bookings/show/:showId
-// Returns all bookings for a show — useful for verifying race condition results
 router.get('/show/:showId', async (req, res, next) => {
   try {
-    const { PrismaClient } = require('@prisma/client');
-    const prisma = new PrismaClient();
+    const showId = parsePositiveInteger(req.params.showId);
+
+    if (!showId) {
+      return res.status(400).json({ message: 'showId must be a positive integer' });
+    }
 
     const bookings = await prisma.booking.findMany({
-      where: { showId: Number(req.params.showId) },
+      where: { showId },
       include: {
         user: { select: { id: true, name: true } },
         seat: { select: { id: true, number: true } }
@@ -59,12 +53,12 @@ router.get('/show/:showId', async (req, res, next) => {
       orderBy: { createdAt: 'asc' }
     });
 
-    res.status(200).json({
+    return res.status(200).json({
       total: bookings.length,
       bookings
     });
-  } catch (err) {
-    next(err);
+  } catch (error) {
+    return next(error);
   }
 });
 
